@@ -100,6 +100,18 @@ async function handleAction(action, input) {
     case "get_plugin_data": return getPluginData(input);
     case "set_properties": return setProperties(input);
 
+    // Variables (Design Tokens)
+    case "create_variable_collection": return createVariableCollection(input);
+    case "create_color_variable": return createColorVariable(input);
+    case "bind_variable_to_fill": return bindVariableToFill(input);
+    case "bind_variable_to_stroke": return bindVariableToStroke(input);
+    case "set_explicit_variable_mode": return setExplicitVariableMode(input);
+    case "reparent_node": return reparentNode(input);
+    case "list_variable_collections": return listVariableCollections(input);
+    case "list_variables": return listVariables(input);
+    case "get_node_info": return getNodeInfo(input);
+    case "offset_children": return offsetChildren(input);
+
     default:
       throw new Error("Unknown action: " + action);
   }
@@ -263,10 +275,10 @@ function addEffect({ nodeId, type, radius = 8, spread = 0, hex = "#000000", opac
   const n = getNode(nodeId);
   if (!("effects" in n)) throw new Error("Node does not support effects");
   const newEff = (() => {
-    if (type === "LAYER_BLUR" || type === "BACKGROUND_BLUR") return { type, radius };
+    if (type === "LAYER_BLUR" || type === "BACKGROUND_BLUR") return { type, radius, visible: true };
     const rgb = hexToRGB(hex);
     const color = { r: rgb.r, g: rgb.g, b: rgb.b, a: opacity };
-    return { type, radius, spread, color, offset: { x: offsetX, y: offsetY } };
+    return { type, radius, spread, color, offset: { x: offsetX, y: offsetY }, visible: true, blendMode: "NORMAL" };
   })();
   const currentEffects = [];
   for (let i = 0; i < n.effects.length; i++) currentEffects.push(n.effects[i]);
@@ -419,7 +431,6 @@ function getPluginData({ nodeId, key }) {
 }
 function setProperties({ nodeId, props }) {
   const n = getNode(nodeId);
-  // Whitelisted scalar props (expand as needed)
   const allowed = [
     "x","y","rotation","opacity","visible","locked",
     "layoutAlign","layoutGrow",
@@ -435,4 +446,146 @@ function setProperties({ nodeId, props }) {
     }
   }
   return { nodeId };
+}
+
+// ---------- Variables (Design Tokens) ----------
+function createVariableCollection({ name, modes }) {
+  const collection = figma.variables.createVariableCollection(name);
+  const firstModeId = collection.modes[0].modeId;
+  if (Array.isArray(modes) && modes.length > 0) {
+    collection.renameMode(firstModeId, modes[0]);
+    for (let i = 1; i < modes.length; i++) {
+      collection.addMode(modes[i]);
+    }
+  }
+  return {
+    collectionId: collection.id,
+    name: collection.name,
+    modes: collection.modes.map(m => ({ modeId: m.modeId, name: m.name }))
+  };
+}
+
+function createColorVariable({ name, collectionId, modeValues }) {
+  const variable = figma.variables.createVariable(name, collectionId, "COLOR");
+  if (Array.isArray(modeValues)) {
+    for (const mv of modeValues) {
+      const rgb = hexToRGB(mv.hex);
+      const a = typeof mv.opacity === "number" ? mv.opacity : 1;
+      variable.setValueForMode(mv.modeId, { r: rgb.r, g: rgb.g, b: rgb.b, a });
+    }
+  }
+  return {
+    variableId: variable.id,
+    name: variable.name,
+    collectionId
+  };
+}
+
+function bindVariableToFill({ nodeId, variableId }) {
+  const n = getNode(nodeId);
+  assertFills(n);
+  const variable = figma.variables.getVariableById(variableId);
+  if (!variable) throw new Error("Variable not found: " + variableId);
+  const currentFills = n.fills;
+  if (!currentFills || currentFills.length === 0) {
+    n.fills = [figma.variables.setBoundVariableForPaint({ type: "SOLID", color: { r: 0, g: 0, b: 0 } }, "color", variable)];
+  } else {
+    const newFills = [];
+    for (let i = 0; i < currentFills.length; i++) {
+      if (i === 0 && currentFills[i].type === "SOLID") {
+        newFills.push(figma.variables.setBoundVariableForPaint(currentFills[i], "color", variable));
+      } else {
+        newFills.push(currentFills[i]);
+      }
+    }
+    n.fills = newFills;
+  }
+  return { nodeId, variableId };
+}
+
+function bindVariableToStroke({ nodeId, variableId }) {
+  const n = getNode(nodeId);
+  if (!("strokes" in n)) throw new Error("Node does not support strokes");
+  const variable = figma.variables.getVariableById(variableId);
+  if (!variable) throw new Error("Variable not found: " + variableId);
+  const currentStrokes = n.strokes;
+  if (!currentStrokes || currentStrokes.length === 0) {
+    n.strokes = [figma.variables.setBoundVariableForPaint({ type: "SOLID", color: { r: 0, g: 0, b: 0 } }, "color", variable)];
+  } else {
+    const newStrokes = [];
+    for (let i = 0; i < currentStrokes.length; i++) {
+      if (i === 0 && currentStrokes[i].type === "SOLID") {
+        newStrokes.push(figma.variables.setBoundVariableForPaint(currentStrokes[i], "color", variable));
+      } else {
+        newStrokes.push(currentStrokes[i]);
+      }
+    }
+    n.strokes = newStrokes;
+  }
+  return { nodeId, variableId };
+}
+
+function setExplicitVariableMode({ nodeId, collectionId, modeId }) {
+  const n = getNode(nodeId);
+  if (!("setExplicitVariableModeForCollection" in n)) throw new Error("Node does not support explicit variable modes");
+  n.setExplicitVariableModeForCollection(collectionId, modeId);
+  return { nodeId, collectionId, modeId };
+}
+
+function reparentNode({ nodeId, parentId }) {
+  const child = getNode(nodeId);
+  const parent = getNode(parentId);
+  if (!("appendChild" in parent)) throw new Error("Parent does not support children");
+  parent.appendChild(child);
+  return { nodeId, parentId };
+}
+
+function listVariableCollections() {
+  const collections = figma.variables.getLocalVariableCollections();
+  return collections.map(c => ({
+    collectionId: c.id,
+    name: c.name,
+    modes: c.modes.map(m => ({ modeId: m.modeId, name: m.name })),
+    variableCount: c.variableIds.length
+  }));
+}
+
+function listVariables({ collectionId }) {
+  const collection = figma.variables.getVariableCollectionById(collectionId);
+  if (!collection) throw new Error("Collection not found: " + collectionId);
+  const results = [];
+  for (const vid of collection.variableIds) {
+    const v = figma.variables.getVariableById(vid);
+    if (v) {
+      results.push({ variableId: v.id, name: v.name, resolvedType: v.resolvedType });
+    }
+  }
+  return results;
+}
+
+function getNodeInfo({ nodeId }) {
+  const n = getNode(nodeId);
+  return {
+    id: n.id,
+    name: n.name,
+    type: n.type,
+    x: "x" in n ? n.x : undefined,
+    y: "y" in n ? n.y : undefined,
+    width: "width" in n ? n.width : undefined,
+    height: "height" in n ? n.height : undefined
+  };
+}
+
+function offsetChildren({ parentId, dx, dy }) {
+  const parent = getNode(parentId);
+  if (!("children" in parent)) throw new Error("Node has no children");
+  let count = 0;
+  for (const child of parent.children) {
+    if ("x" in child && "y" in child) {
+      child.x = child.x + dx;
+      child.y = child.y + dy;
+      count++;
+    }
+  }
+  return { parentId, dx, dy, childrenMoved: count };
 }
